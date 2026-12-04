@@ -184,9 +184,20 @@ fn main() -> ExitCode {
     match run(Cli::parse()) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("de: {message}");
+            let _ = writeln!(io::stderr().lock(), "de: {message}");
             ExitCode::from(2)
         }
+    }
+}
+
+fn write_stdout(
+    write: impl FnOnce(&mut io::StdoutLock<'_>) -> io::Result<()>,
+) -> Result<(), String> {
+    let mut stdout = io::stdout().lock();
+    match write(&mut stdout).and_then(|()| stdout.flush()) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == io::ErrorKind::BrokenPipe => Ok(()),
+        Err(error) => Err(format!("cannot write stdout: {error}")),
     }
 }
 
@@ -199,28 +210,32 @@ fn run(cli: Cli) -> Result<(), String> {
     match command {
         Some(CliCommand::Init { shell }) => {
             let script = shell_init(shell.name()).expect("Clap limits shells to supported values");
-            println!("{script}");
+            write_stdout(|stdout| writeln!(stdout, "{script}"))?;
         }
         Some(CliCommand::Languages) => {
             let mut definitions: Vec<_> = de::document::syntax_definitions().collect();
             definitions.sort_unstable();
-            for (name, extensions) in definitions {
-                let mut extensions: Vec<_> = extensions.iter().map(String::as_str).collect();
-                extensions.sort_unstable();
-                let extensions = if extensions.is_empty() {
-                    "(none)".to_owned()
-                } else {
-                    extensions.join(", ")
-                };
-                println!("{name}\t{extensions}");
-            }
+            write_stdout(|stdout| {
+                for (name, extensions) in definitions {
+                    let mut extensions: Vec<_> = extensions.iter().map(String::as_str).collect();
+                    extensions.sort_unstable();
+                    let extensions = if extensions.is_empty() {
+                        "(none)".to_owned()
+                    } else {
+                        extensions.join(", ")
+                    };
+                    writeln!(stdout, "{name}\t{extensions}")?;
+                }
+                Ok(())
+            })?;
         }
         Some(CliCommand::Theme {
             command: Some(ThemeCommand::Create { name }),
         }) => {
             let path = create_custom_theme(&name)
                 .map_err(|error| format!("cannot create theme {name:?}: {error}"))?;
-            eprintln!(
+            let _ = writeln!(
+                io::stderr().lock(),
                 "Created theme {name} in {}. Edit its colors, then run `de theme` to preview it.",
                 path.display()
             );
@@ -250,7 +265,11 @@ fn run(cli: Cli) -> Result<(), String> {
             if let Some((name, path)) =
                 run_theme_editor(app, draft, builtin).map_err(|error| error.to_string())?
             {
-                eprintln!("Saved theme {name} to {}", path.display());
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "Saved theme {name} to {}",
+                    path.display()
+                );
             }
         }
         Some(CliCommand::Config {
@@ -258,7 +277,7 @@ fn run(cli: Cli) -> Result<(), String> {
         }) => {
             let path =
                 theme_config_path().map_err(|error| format!("cannot locate config: {error}"))?;
-            println!("{}", path.display());
+            write_stdout(|stdout| writeln!(stdout, "{}", path.display()))?;
         }
         Some(CliCommand::Config { command: None }) => {
             require_terminal()?;
@@ -274,7 +293,7 @@ fn run(cli: Cli) -> Result<(), String> {
             {
                 let path = save_settings(defaults, &display)
                     .map_err(|error| format!("cannot save settings: {error}"))?;
-                eprintln!("Saved settings to {}", path.display());
+                let _ = writeln!(io::stderr().lock(), "Saved settings to {}", path.display());
             }
         }
         Some(CliCommand::Config {
@@ -304,7 +323,12 @@ fn run(cli: Cli) -> Result<(), String> {
             {
                 let path = save_theme(theme.name())
                     .map_err(|error| format!("cannot save theme: {error}"))?;
-                eprintln!("Saved theme {} to {}", theme.name(), path.display());
+                let _ = writeln!(
+                    io::stderr().lock(),
+                    "Saved theme {} to {}",
+                    theme.name(),
+                    path.display()
+                );
             }
         }
         None => {
