@@ -15,6 +15,18 @@ Press `e` to edit a regular UTF-8 file with the built-in editor.
 Press `o` to open a file in its default application.
 `de` has no file delete, rename, or copy commands.
 
+## What's new in v0.11.0
+
+- Press `/` to filter immediate child names without scanning other folders or file contents.
+- Press `Ctrl-R` to switch between local and recursive search while keeping the query.
+- Press `Shift+Tab` to select `Names`, `Content`, or `Both`; content search enables recursion.
+- Browse folders without leaving search. Each folder change clears the query but keeps the search settings.
+- Recursive search skips common dependency and generated directories. Configure `[search].exclude_dirs`, or press `Ctrl-X` to include them.
+- Press `Alt+.` to toggle hidden files independently of directory exclusions.
+- Startup fuzzy lookup remains recursive and still requires an explicit selection.
+
+See the [v0.11.0 release notes](https://github.com/reyamira/de/releases/tag/v0.11.0).
+
 ## What's new in v0.10.0
 
 - Open an existing file directly with `de PATH`, including an explicit hidden file.
@@ -148,7 +160,7 @@ Direct file startup does not bypass the editor's file safety rules, including it
 Use `de -- config` to treat `config` as a path or fuzzy query.
 
 If the argument does not name an existing path, `de` starts interactive fuzzy lookup below the current directory.
-Lookup starts in `Files & folders` mode and always requires a selection, even for one result.
+Lookup starts in recursive `Names` mode and always requires a selection, even for one result.
 `Enter` chooses a selected folder or opens a selected file.
 From that file viewer, `Escape` returns to the lookup results.
 In startup lookup, `Escape` exits without changing the shell's working directory.
@@ -162,10 +174,14 @@ Lookup uses no global index and keeps the search policies and limits below.
 | `PageUp` / `PageDown` | Jump one visible page through the entries |
 | `Right`, `l`, `Tab` | Make the previewed directory current |
 | `Left`, `h`, `Backspace` | Go to the parent directory |
-| `/` | Search names and text recursively under the current folder |
-| `Shift+Tab` (search) | Cycle `Both`, `Files & folders`, and `Content` without clearing the query |
-| `Up` / `Down`, `PageUp` / `PageDown`, `Home` / `End` (search) | Select only filtered results |
-| `Left`, `Right`, `Tab` (search) | Do not browse folders; `Escape` restores browsing only in ordinary `/` search |
+| `/` | Filter immediate child names in the current folder |
+| `Ctrl-R` (search) | Toggle local / recursive depth, keeping the query |
+| `Shift+Tab` (search) | Cycle `Names`, `Content`, `Both`; selecting content enables recursive search |
+| `Ctrl-X` (search) | Include / exclude configured dependency and generated directories |
+| `Alt+.` (search) | Toggle hidden files independently of recursive directory exclusions |
+| `Up` / `Down`, `PageUp` / `PageDown`, `Home` / `End` (search) | Select filtered results |
+| `Left`, `Right`, `Tab` (search) | Browse folders without leaving search; clear the query after navigation |
+| `Enter` (search) | Enter the selected folder or view a file; startup lookup still chooses a folder |
 | `s` | Toggle sorting by name or modification time |
 | `Shift+S` | Toggle ascending or descending order |
 | `v` | View the highlighted file inline |
@@ -208,49 +224,60 @@ Press `f` again to restore the normal inline size.
 The [viewer guide](docs/viewer.md) covers supported formats, controls, graphics
 requirements, Markdown rendering, and size limits.
 
-### Recursive search
+### Local filtering and recursive search
 
-Press `/` to search names and text under the current folder.
-Names use case-insensitive fuzzy matching. Content uses literal, case-insensitive text.
-Neither mode uses regular expressions.
-Search starts in `Both` mode.
-Press `Shift+Tab` while typing to cycle through `Files & folders`, `Content`, and `Both`.
-The header shows only `/ query▏`.
-The footer shows only the active mode and its `Shift+Tab` control.
-The app remembers the mode until it closes.
-`Files & folders` matches the full relative path, including parent directory names.
-Exact basename or relative-path matches rank first, then substring matches, then other fuzzy matches.
-Other fuzzy matches can use nonadjacent characters in order.
+Press `/` to filter the current folder's immediate child names.
+Local filtering matches basenames, not parent paths or file contents.
+It uses the visible browser listing, including ignored and generated folders.
+It does not start a recursive scan.
+Names use case-insensitive fuzzy matching, with exact matches before substrings and other fuzzy matches.
 Highlights mark the original matched characters, including nonadjacent characters in UTF-8 names.
-Ranking covers only results collected within the existing result limit, not every possible match in the subtree.
-`Content` matches literal original source text.
-`Both` combines fuzzy name matches with literal content matches.
-In-file viewer find stays literal.
-Results group matching source lines under one filename.
-Unselected rows use muted directory names and source numbers.
-File headers show matching line counts when space permits.
-Only matching names and source excerpts receive query highlights.
-The selected result uses a full-row reverse or filled style from the current theme.
-Matches within that row use underlines without changing its selection colors.
-The footer adds counts, progress, and controls when space permits.
-It keeps the result-limit warning when results reach the limit.
-`Up`, `Down`, `PageUp`, `PageDown`, `Home`, and `End` select only filtered results.
-Search continues in the background.
-`Enter` chooses a folder result or opens a file in the viewer.
-For content results, the viewer opens at the exact source match.
-Visible Markdown text opens in rendered mode; hidden Markdown syntax opens in source mode.
-SVG content matches open highlighted XML source.
-`Left`, `Right`, and plain `Tab` do not browse folders during search.
-During ordinary `/` search, press `Escape` before using folder-browsing keys.
-To edit a search result, press `Enter`, then `e`.
-For ordinary `/` search, `Escape` restores the exact folder and selection from before the search.
-From a viewer, `Escape` first returns to the search.
 
-The search respects `.gitignore`, `.ignore`, and the hidden-file setting.
+`Right`, `Tab`, and `Enter` enter the selected folder without leaving search.
+`Left` opens the parent, including when no results match.
+Each successful folder change clears the query and shows that folder's immediate children.
+The depth, content choice, and directory-exclusion override stay unchanged.
+This lets each query narrow the next level without hiding all its children.
+`Escape` removes the filter in the current folder.
+Without navigation, it restores the selection from before search.
+`Ctrl-G` chooses the current folder.
+Startup fuzzy lookup remains recursive `Names`; its `Enter` chooses a folder, and `Escape` cancels lookup.
+
+Press `Ctrl-R` to switch between local filtering and recursive search without clearing the query.
+Recursive `Names` matches the full relative path, including parent directory names.
+Press `Shift+Tab` to cycle `Names`, `Content`, and `Both`.
+Selecting `Content` or `Both` explicitly enables recursive search.
+Returning to local depth always selects `Names`.
+Each new `/` search starts with local `Names` and the directory-exclusion override off.
+Content matching and in-file viewer find use literal, case-insensitive text, not fuzzy matching or regular expressions.
+
+Recursive search prunes these directory basenames before descent:
+`node_modules`, `target`, `dist`, `build`, `.git`, `.venv`, and `__pycache__`.
+To replace that list, add this section to `config.toml` with `de config edit`:
+
+```toml
+[search]
+exclude_dirs = ["node_modules", "target", "dist", "build", ".git", ".venv", "__pycache__"]
+```
+
+Names are exact, case-sensitive directory basenames at any depth, not paths or glob patterns.
+An empty list disables these directory exclusions.
+`Ctrl-X` temporarily includes excluded directories; the footer shows `extras:on`.
+This override does not bypass `.gitignore`, `.ignore`, or the hidden-file setting.
+`Alt+.` changes hidden-file visibility separately.
+Normal browsing and local filtering still reach excluded folders.
+An explicitly opened search root is never pruned, even when its basename is excluded.
+
+Recursive search uses one cancellable background worker, with no global index.
 It does not follow directory symlinks or read symlink contents.
-It skips binary, non-UTF-8, and oversized text files.
-The search uses no global index.
-The footer distinguishes an active search from completed results.
+It skips binary, non-UTF-8, and oversized text contents without hiding matching names.
+Results group matching source lines under one filename, with matching line counts when space permits.
+The viewer opens content results at the exact source match.
+Visible Markdown text opens rendered; hidden syntax and SVG matches open source.
+From the viewer, `Escape` first returns to search.
+To edit a result, press `Enter`, then `e`.
+The footer shows depth, kind, inclusion override, and their controls.
+It adds counts and progress when space permits and retains the result-limit warning.
 See the [viewer guide](docs/viewer.md) for search limits and editor safety rules.
 
 ### Sorting

@@ -25,8 +25,8 @@ const MAX_EXCERPT_CHARS: usize = 240;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub enum SearchScope {
-    #[default]
     Both,
+    #[default]
     Names,
     Content,
 }
@@ -35,7 +35,7 @@ impl SearchScope {
     pub fn label(self) -> &'static str {
         match self {
             Self::Both => "Both",
-            Self::Names => "Files & folders",
+            Self::Names => "Names",
             Self::Content => "Content",
         }
     }
@@ -45,6 +45,22 @@ impl SearchScope {
             Self::Both => Self::Names,
             Self::Names => Self::Content,
             Self::Content => Self::Both,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum SearchDepth {
+    #[default]
+    Local,
+    Recursive,
+}
+
+impl SearchDepth {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Local => "Local",
+            Self::Recursive => "Recursive",
         }
     }
 }
@@ -95,6 +111,7 @@ struct Request {
     query: String,
     show_hidden: bool,
     scope: SearchScope,
+    exclude_dirs: Arc<[String]>,
 }
 
 #[derive(Debug, Default)]
@@ -118,6 +135,7 @@ struct Shared {
 #[derive(Debug)]
 pub struct SearchWorker {
     shared: Arc<Shared>,
+    exclude_dirs: Arc<[String]>,
 }
 
 impl SearchWorker {
@@ -125,7 +143,14 @@ impl SearchWorker {
         let shared = Arc::new(Shared::default());
         let worker = Arc::clone(&shared);
         thread::spawn(move || worker_loop(worker));
-        Self { shared }
+        Self {
+            shared,
+            exclude_dirs: crate::SearchSettings::default().exclude_dirs,
+        }
+    }
+
+    pub(crate) fn set_exclude_dirs(&mut self, names: Arc<[String]>) {
+        self.exclude_dirs = names;
     }
 
     /// Replace the search. Names use fuzzy matching; contents use literal matching.
@@ -160,6 +185,7 @@ impl SearchWorker {
                 query,
                 show_hidden,
                 scope,
+                exclude_dirs: Arc::clone(&self.exclude_dirs),
             });
         }
         self.shared.wake.notify_all();
@@ -364,6 +390,14 @@ fn search(shared: &Shared, request: Request) {
         .require_git(false)
         .follow_links(false)
         .sort_by_file_name(|left, right| left.cmp(right));
+    let exclude_dirs = request.exclude_dirs;
+    builder.filter_entry(move |entry| {
+        entry.depth() == 0
+            || !entry.file_type().is_some_and(|kind| kind.is_dir())
+            || !exclude_dirs
+                .iter()
+                .any(|name| entry.file_name() == name.as_str())
+    });
 
     let mut walk = builder.build();
     loop {
@@ -645,6 +679,75 @@ mod tests {
             .into_iter()
             .flat_map(|batch| batch.hits)
             .collect()
+    }
+
+    #[test]
+    fn prunes_excluded_directories_but_not_files_or_explicit_roots() {
+        let root = tempdir().unwrap();
+        fs::create_dir_all(root.path().join("target/deep")).unwrap();
+        fs::create_dir_all(root.path().join("src")).unwrap();
+        fs::write(root.path().join("target/deep/needle.txt"), "needle").unwrap();
+        fs::write(root.path().join("src/needle.txt"), "needle").unwrap();
+        fs::write(root.path().join("build"), "needle").unwrap();
+        fs::write(root.path().join(".hidden-needle"), "needle").unwrap();
+        fs::write(root.path().join(".ignore"), "ignored-needle\n").unwrap();
+        fs::write(root.path().join("ignored-needle"), "needle").unwrap();
+        let mut worker = SearchWorker::new();
+        let generation = worker.request(
+            root.path().to_path_buf(),
+            "needle".into(),
+            false,
+            SearchScope::Content,
+        );
+        let result = batches(&mut worker, generation);
+        assert_eq!(result.last().unwrap().scanned, 3);
+        assert_eq!(
+            result
+                .iter()
+                .flat_map(|batch| &batch.hits)
+                .filter(|hit| hit.kind == SearchHitKind::Line)
+                .count(),
+            2
+        );
+        assert_eq!(
+            scoped_hits(
+                &mut worker,
+                &root.path().join("target"),
+                "needle",
+                false,
+                SearchScope::Names
+            )
+            .len(),
+            1
+        );
+        worker.set_exclude_dirs(Arc::from([]));
+        let included = scoped_hits(
+            &mut worker,
+            root.path(),
+            "needle",
+            false,
+            SearchScope::Content,
+        );
+        assert_eq!(
+            included
+                .iter()
+                .filter(|hit| hit.kind == SearchHitKind::Line)
+                .count(),
+            3
+        );
+        assert!(!included.iter().any(
+            |hit| hit.path.ends_with(".hidden-needle") || hit.path.ends_with("ignored-needle")
+        ));
+        worker.set_exclude_dirs(Arc::from(["src".to_owned()]));
+        let custom = scoped_hits(
+            &mut worker,
+            root.path(),
+            "needle",
+            false,
+            SearchScope::Names,
+        );
+        assert_eq!(custom.len(), 1);
+        assert!(custom[0].path.ends_with("target/deep/needle.txt"));
     }
 
     #[test]

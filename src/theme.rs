@@ -59,6 +59,7 @@ pub struct Config {
     saved_theme: Option<String>,
     display: DisplaySettings,
     defaults: BrowseDefaults,
+    search: crate::SearchSettings,
 }
 
 impl Config {
@@ -68,6 +69,7 @@ impl Config {
             saved_theme: None,
             display: DisplaySettings::default(),
             defaults: BrowseDefaults::default(),
+            search: crate::SearchSettings::default(),
         }
     }
 
@@ -94,6 +96,7 @@ impl Config {
         let mut catalog = Self::built_ins();
         catalog.display = DisplaySettings::from_document(&document)?;
         catalog.defaults = BrowseDefaults::from_document(&document)?;
+        catalog.search = crate::SearchSettings::from_document(&document)?;
 
         if let Some(item) = document.get("theme") {
             if let Some(name) = item.as_str() {
@@ -159,6 +162,10 @@ impl Config {
 
     pub const fn defaults(&self) -> BrowseDefaults {
         self.defaults
+    }
+
+    pub fn search(&self) -> &crate::SearchSettings {
+        &self.search
     }
 
     pub fn next(&self, current: &str) -> Theme {

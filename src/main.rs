@@ -36,9 +36,13 @@ mod terminal_input;
 const PICKER_HELP: &str = "Picker controls:
   ↑/↓ or j/k         Select          PageUp/PageDown  Jump a page
   → or l/Tab         Open folder     ← or h/Backspace  Go to parent
-  /                  Recursive fuzzy names + literal text search
-  Shift+Tab (search) Cycle Both / Files & folders / Content, keeping the query
-  ↑/↓ (search)       Select results; Esc restores browsing or cancels startup lookup
+  /                  Filter current-folder names (no recursive scan)
+  Ctrl-R (search)    Toggle local / recursive depth, keeping the query
+  Shift+Tab (search) Cycle Names / Content / Both; content enables recursion
+  Ctrl-X (search)    Include / exclude configured generated directories
+  Alt+. (search)     Toggle hidden files; ignore rules still apply recursively
+  ←/→/Tab (search)   Browse folders and clear query; Enter enters or views
+  Esc (search)       Clear filter here, or cancel startup lookup
   Shift+S            Ascending / descending
   v                  View file inline   Esc / q           Return to picker
   f (viewer)         Toggle inline / full terminal size
@@ -338,6 +342,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 .map_err(|error| format!("cannot open start path or query: {error}"))?;
             app.set_theme(resolve_theme(theme, &catalog)?);
             app.set_display_settings(catalog.display().clone());
+            app.set_search_settings(catalog.search().clone());
             if let Some(action) = run_picker(app).map_err(|error| error.to_string())? {
                 match action {
                     PickerAction::ChangeDirectory(path) => {
@@ -1203,6 +1208,17 @@ fn handle_key(app: &mut App, key: KeyEvent, page_rows: usize) -> NavigationResul
 
     if app.is_searching() {
         match key.code {
+            KeyCode::Char('r') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.toggle_search_depth()
+            }
+            KeyCode::Char('x') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                app.toggle_search_exclusions()
+            }
+            KeyCode::Char('.') if key.modifiers.contains(KeyModifiers::ALT) => app.toggle_hidden(),
+            KeyCode::Right | KeyCode::Tab if !key.modifiers.contains(KeyModifiers::SHIFT) => {
+                app.enter_selected()
+            }
+            KeyCode::Left => app.go_parent(),
             KeyCode::Up => app.move_up(),
             KeyCode::Down => app.move_down(),
             KeyCode::PageUp => app.page_up(page_rows),
@@ -1672,7 +1688,7 @@ mod tests {
             NavigationResult::Continue
         );
         assert_eq!(app.search_query(), "s");
-        assert!(app.entries().is_empty());
+        assert_eq!(app.entries().len(), 2);
 
         let escape = KeyEvent::new(KeyCode::Escape, KeyModifiers::NONE);
         assert_eq!(handle_key(&mut app, escape, 5), NavigationResult::Continue);
@@ -1746,99 +1762,69 @@ mod tests {
     }
 
     #[test]
-    fn search_scope_keys_keep_query_and_do_not_browse() {
+    fn search_controls_keep_query_and_separate_depth_kind_and_exclusions() {
+        use de::search::{SearchDepth, SearchScope};
         let temp = tempdir().unwrap();
         fs::create_dir(temp.path().join("needle")).unwrap();
         let mut app = App::new(temp.path().to_path_buf()).unwrap();
         app.begin_search();
-        app.push_search_char('n');
-        let root = app.current_dir().to_path_buf();
+        app.paste("n");
+        let control = |ch| KeyEvent::new(KeyCode::Char(ch), KeyModifiers::CONTROL);
+        handle_key(&mut app, control('r'), 5);
+        assert_eq!(app.search_depth(), SearchDepth::Recursive);
+        assert_eq!(app.search_scope(), SearchScope::Names);
+        handle_key(&mut app, control('x'), 5);
+        assert!(app.search_include_excluded());
         for (key, scope) in [
             (
                 KeyEvent::new(KeyCode::BackTab, KeyModifiers::NONE),
-                de::search::SearchScope::Names,
+                SearchScope::Content,
             ),
             (
                 KeyEvent::new(KeyCode::Tab, KeyModifiers::SHIFT),
-                de::search::SearchScope::Content,
+                SearchScope::Both,
             ),
         ] {
             assert_eq!(handle_key(&mut app, key, 5), NavigationResult::Continue);
             assert_eq!(app.search_scope(), scope);
             assert_eq!(app.search_query(), "n");
-            assert_eq!(app.current_dir(), root.as_path());
+            assert_eq!(app.current_dir(), temp.path());
         }
+        handle_key(&mut app, control('r'), 5);
+        assert_eq!(app.search_depth(), SearchDepth::Local);
+        assert_eq!(app.search_scope(), SearchScope::Names);
+        assert_eq!(app.search_query(), "n");
+        handle_key(&mut app, KeyCode::BackTab.into(), 5);
+        assert_eq!(app.search_depth(), SearchDepth::Recursive);
+        assert_eq!(app.search_scope(), SearchScope::Content);
     }
 
     #[test]
-    fn search_navigation_stays_in_the_active_results() {
-        use de::search::{SearchHitKind, SearchScope};
-
+    fn search_navigation_browses_without_leaving_the_filter() {
         let temp = tempdir().unwrap();
         let folder = temp.path().join("needle-dir");
         fs::create_dir(&folder).unwrap();
         fs::write(folder.join("inside.txt"), "needle inside\n").unwrap();
-        fs::write(temp.path().join("notes.txt"), "needle outside\n").unwrap();
         let mut app = App::new(temp.path().to_path_buf()).unwrap();
         app.begin_search();
-        for ch in "needle".chars() {
-            app.push_search_char(ch);
+        for enter in [KeyCode::Right, KeyCode::Tab, KeyCode::Enter] {
+            app.paste("needle");
+            assert_eq!(
+                handle_key(&mut app, enter.into(), 5),
+                NavigationResult::Continue
+            );
+            assert_eq!(app.current_dir(), folder);
+            assert!(app.search_query().is_empty());
+            assert!(app.is_searching());
+            app.paste("no-match");
+            handle_key(&mut app, KeyCode::Left.into(), 5);
+            assert_eq!(app.current_dir(), temp.path());
+            assert!(app.search_query().is_empty());
+            assert_eq!(app.selected_entry().unwrap().path, folder);
         }
-        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
-        for scope in [SearchScope::Both, SearchScope::Names, SearchScope::Content] {
-            let deadline = std::time::Instant::now() + Duration::from_secs(10);
-            while app.search_pending() {
-                app.poll_search();
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "search did not finish"
-                );
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            assert_eq!(app.search_scope(), scope);
-            assert!(app.entries().len() >= 2);
-            for index in 0..app.entries().len() {
-                let kind = app.search_hit(index).unwrap().kind;
-                match scope {
-                    SearchScope::Both => {}
-                    SearchScope::Names => assert_eq!(kind, SearchHitKind::Name),
-                    SearchScope::Content => assert_ne!(kind, SearchHitKind::Name),
-                }
-            }
-            handle_key(&mut app, key(KeyCode::Home), 1);
-            let selected = app.selected_entry().unwrap().path.clone();
-            for code in [KeyCode::Left, KeyCode::Right, KeyCode::Tab] {
-                assert_eq!(
-                    handle_key(&mut app, key(code), 1),
-                    NavigationResult::Continue
-                );
-                assert_eq!(app.current_dir(), temp.path());
-                assert_eq!(app.selected_entry().unwrap().path, selected);
-                assert_eq!(app.search_query(), "needle");
-                assert_eq!(app.search_scope(), scope);
-                assert!(!app.is_viewing());
-            }
-            handle_key(&mut app, key(KeyCode::Down), 1);
-            assert_eq!(app.selected(), 1);
-            handle_key(&mut app, key(KeyCode::Up), 1);
-            assert_eq!(app.selected(), 0);
-            handle_key(&mut app, key(KeyCode::PageDown), 1);
-            assert_eq!(app.selected(), 1);
-            handle_key(&mut app, key(KeyCode::PageUp), 1);
-            assert_eq!(app.selected(), 0);
-            handle_key(&mut app, key(KeyCode::End), 1);
-            assert_eq!(app.selected(), app.entries().len() - 1);
-            handle_key(&mut app, key(KeyCode::Home), 1);
-            assert_eq!(app.selected(), 0);
-            handle_key(&mut app, KeyCode::BackTab.into(), 1);
-        }
-        handle_key(&mut app, key(KeyCode::Escape), 1);
-        handle_key(&mut app, key(KeyCode::Right), 1);
-        assert_eq!(app.current_dir(), folder);
-        handle_key(&mut app, key(KeyCode::Left), 1);
+        handle_key(&mut app, KeyCode::Escape.into(), 5);
+        assert!(!app.is_searching());
         assert_eq!(app.current_dir(), temp.path());
-        handle_key(&mut app, key(KeyCode::Tab), 1);
-        assert_eq!(app.current_dir(), folder);
     }
 
     #[test]

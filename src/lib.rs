@@ -26,7 +26,9 @@ pub mod theme_editor_ui;
 mod ui;
 
 pub use app::{App, Entry, NavigationResult, Preview, SortDirection, SortMode, ThemeSample};
-pub use config::{BrowseDefaults, DateFormat, DisplaySettings, TimeFormat, Timezone};
+pub use config::{
+    BrowseDefaults, DateFormat, DisplaySettings, SearchSettings, TimeFormat, Timezone,
+};
 pub use settings::{Setting, SettingsPicker};
 pub use theme::{
     Config, Palette, THEME_ENV, Theme, create_custom_theme, create_custom_theme_from,

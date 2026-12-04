@@ -11,7 +11,7 @@ From this viewer, `Escape` returns to the parent directory with that file select
 Direct file startup keeps the editor's file safety rules, including rejection of symbolic links.
 
 If the argument names no existing path, `de` starts interactive fuzzy lookup below the current directory.
-Lookup starts with `Files & folders`, not content search.
+Lookup starts with recursive `Names`, not content search.
 It always requires interactive selection, even when only one result matches.
 `Enter` chooses a folder or opens a file.
 From that file viewer, `Escape` returns to lookup results.
@@ -279,34 +279,55 @@ Atomic replacement does not preserve ownership, inode identity, extended attribu
 The final external-change check cannot lock out another process that writes during replacement.
 File data is synced before replacement; directory-entry crash durability is not guaranteed.
 
-## Search limits
+## Search behavior and limits
 
-Search runs in one background worker below the folder where search started.
-New queries cancel old work, and stale results cannot replace current results.
-Names use case-insensitive fuzzy matching. Content uses literal, case-insensitive matching.
+`/` starts a local fuzzy names filter over the current folder's immediate children.
+It matches only basenames in the visible browser listing, including ignored or generated entries.
+It does not search file contents or start recursive traversal.
+The hidden-file setting still applies.
+`Right`, `Tab`, and `Enter` enter a selected folder without leaving search.
+`Left` opens the parent even when the query has no results.
+Successful navigation clears the query, shows the new folder's children, and keeps depth, kind, and inclusion override.
+`Escape` clears search in the current folder; without navigation it restores the starting selection.
+Startup lookup remains recursive `Names`; `Enter` chooses a folder and `Escape` cancels lookup.
+`Ctrl-G` chooses the current folder in all these modes.
+
+`Ctrl-R` toggles local / recursive depth without clearing the query.
+`Shift+Tab` cycles `Names`, `Content`, and `Both`.
+Selecting content explicitly enables recursive depth; returning to local depth selects `Names`.
+Each new `/` search resets to local `Names` with directory exclusions enabled.
+Names use case-insensitive fuzzy matching.
+Content and in-file viewer find use literal, case-insensitive text.
 Neither uses regular expressions.
-In-file viewer find remains literal.
-The browser offers `Both`, `Files & folders`, and `Content` scopes.
-For `/` search, `Both` is the initial scope.
-Startup lookup starts in `Files & folders`.
-During search input, `Shift+Tab` cycles scopes without clearing the query.
-The app remembers the scope for the current session, not in configuration.
-The header shows only `/ query▏`, with the query tail visible on narrow terminals.
-The footer shows only the active mode and its `Shift+Tab` control.
-`Up`, `Down`, `PageUp`, `PageDown`, `Home`, and `End` select only filtered results.
-`Left`, `Right`, and plain `Tab` do not browse folders during search.
-During ordinary `/` search, press `Escape` before using folder-browsing keys.
-For `/` search, `Escape` restores the folder and selection from before search.
-For startup lookup, `Escape` exits without changing the shell's working directory.
-`Enter` chooses the selected folder or opens the selected file in the viewer.
-For content results, the viewer opens at the exact source match.
-From a viewer, `Escape` first returns to search.
-Name matching uses the full relative path, including parent directory names.
-Exact basename or relative-path matches rank first, then substring matches, then other fuzzy matches.
+Recursive names match the full relative path, including parent directory names.
+Exact basename or relative-path matches rank first, then substrings, then other fuzzy matches.
 Other fuzzy matches use characters in order without requiring adjacent characters.
-Name highlights mark original matched characters, including nonadjacent characters in UTF-8 names.
-Content matching uses literal original source text.
+Highlights retain original UTF-8 byte ranges.
 `Both` combines fuzzy name matches with literal content matches.
+
+Recursive search uses one background worker under the current folder.
+New queries, depth changes, kind changes, and inclusion changes cancel old work.
+Stale results cannot replace current results.
+The default excluded directory basenames are `node_modules`, `target`, `dist`, `build`, `.git`, `.venv`, and `__pycache__`.
+Directories are pruned before descent.
+Set `[search].exclude_dirs` in `config.toml` to replace this list:
+
+```toml
+[search]
+exclude_dirs = ["node_modules", "target", "dist", "build", ".git", ".venv", "__pycache__"]
+```
+
+Values must be exact, case-sensitive directory basenames, not paths or patterns.
+An empty array disables these exclusions.
+`Ctrl-X` toggles their temporary override, shown as `extras:on` or `extras:off`.
+It does not bypass hidden-file or ignore rules.
+`Alt+.` toggles hidden-file visibility separately.
+Normal browsing and local filtering can still enter excluded folders.
+An explicitly selected root is exempt from basename exclusions.
+
+`Up`, `Down`, `PageUp`, `PageDown`, `Home`, and `End` select filtered results.
+Files open in the viewer; content results open at the exact source match.
+From the viewer, `Escape` first returns to search.
 Each matching original line produces one content result.
 Results highlight matching excerpt text and retain exact original-byte activation targets.
 Each excerpt contains up to 240 source characters around the first match.
@@ -333,9 +354,10 @@ Within each file, content results follow source-line order.
 The result limit is 10,000 name and line matches, excluding content-only file headers.
 Ranking covers only collected results within this limit, not all possible matches below the search folder.
 Search uses no global index.
-The footer prioritizes the active mode and its control, and retains the result-limit warning.
-It adds name, line, and content-file counts, progress, scanned paths, and `Esc` when space permits.
-On narrow terminals, `N`, `L`, `F`, and `S` mean names, lines, content files, and scanned paths.
-`Names` abbreviates the `Files & folders` mode when necessary.
-`⇧Tab` abbreviates `Shift+Tab` on the narrowest usable terminals.
-If necessary, `B`, `N`, and `C` abbreviate `Both`, `Files & folders`, and `Content` to retain the limit warning.
+The header shows `/ query▏`, keeping the query tail visible on narrow terminals.
+The footer prioritizes depth, kind, their controls, and the directory-exclusion override.
+`^R` means `Ctrl-R`, `^X` means `Ctrl-X`, and `⇧Tab` means `Shift+Tab`.
+Compact mode labels use `L` / `R` for local / recursive and `N` / `C` / `B` for names / content / both.
+Compact inclusion controls use `+` for included excluded directories and `-` for excluded directories.
+The footer retains the result-limit warning and adds navigation hints, counts, and progress when space permits.
+`N`, `L`, `F`, and `S` in counts mean names, lines, content files, and scanned paths.

@@ -210,6 +210,66 @@ pub const fn sort_direction_name(direction: SortDirection) -> &'static str {
     }
 }
 
+/// Directory basenames pruned only during recursive search.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SearchSettings {
+    pub(crate) exclude_dirs: std::sync::Arc<[String]>,
+}
+
+impl Default for SearchSettings {
+    fn default() -> Self {
+        Self {
+            exclude_dirs: [
+                "node_modules",
+                "target",
+                "dist",
+                "build",
+                ".git",
+                ".venv",
+                "__pycache__",
+            ]
+            .map(str::to_owned)
+            .into(),
+        }
+    }
+}
+
+impl SearchSettings {
+    pub fn exclude_dirs(&self) -> &[String] {
+        &self.exclude_dirs
+    }
+
+    pub(crate) fn from_document(document: &DocumentMut) -> io::Result<Self> {
+        let Some(item) = document.get("search") else {
+            return Ok(Self::default());
+        };
+        let table = item
+            .as_table()
+            .ok_or_else(|| invalid_data("search must be a table"))?;
+        let Some(item) = table.get("exclude_dirs") else {
+            return Ok(Self::default());
+        };
+        let array = item.as_array().ok_or_else(|| {
+            invalid_data("search.exclude_dirs must be an array of directory names")
+        })?;
+        let mut names = Vec::with_capacity(array.len());
+        for value in array {
+            let name = value.as_str().ok_or_else(|| {
+                invalid_data("search.exclude_dirs must contain only directory names")
+            })?;
+            if name.is_empty() || matches!(name, "." | "..") || name.contains(['/', '\\']) {
+                return Err(invalid_data(
+                    "search.exclude_dirs entries must be nonempty directory basenames, not paths",
+                ));
+            }
+            names.push(name.to_owned());
+        }
+        Ok(Self {
+            exclude_dirs: names.into(),
+        })
+    }
+}
+
 /// Starting state for the picker's in-session toggles, read from `[defaults]`.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct BrowseDefaults {
@@ -342,6 +402,38 @@ mod tests {
     fn parse(contents: &str) -> io::Result<DisplaySettings> {
         let document = contents.parse::<DocumentMut>().unwrap();
         DisplaySettings::from_document(&document)
+    }
+
+    #[test]
+    fn search_exclusions_replace_defaults_and_reject_paths() {
+        let parse =
+            |text: &str| SearchSettings::from_document(&text.parse::<DocumentMut>().unwrap());
+        assert_eq!(
+            parse("[search]\nexclude_dirs = ['cache', '.generated']")
+                .unwrap()
+                .exclude_dirs(),
+            ["cache", ".generated"]
+        );
+        assert!(
+            parse("[search]\nexclude_dirs = []")
+                .unwrap()
+                .exclude_dirs()
+                .is_empty()
+        );
+        for invalid in [
+            "search = true",
+            "[search]\nexclude_dirs = true",
+            "[search]\nexclude_dirs = [1]",
+            "[search]\nexclude_dirs = ['']",
+            "[search]\nexclude_dirs = ['..']",
+            "[search]\nexclude_dirs = ['a/b']",
+            "[search]\nexclude_dirs = ['a\\\\b']",
+        ] {
+            assert_eq!(
+                parse(invalid).unwrap_err().kind(),
+                io::ErrorKind::InvalidData
+            );
+        }
     }
 
     #[test]

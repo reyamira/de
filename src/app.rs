@@ -190,6 +190,9 @@ pub struct App {
     search_query: String,
     startup_lookup: bool,
     search_scope: crate::search::SearchScope,
+    search_depth: crate::search::SearchDepth,
+    search_settings: crate::SearchSettings,
+    search_include_excluded: bool,
     search_snapshot: Option<SearchSnapshot>,
     search_worker: crate::search::SearchWorker,
     search_generation: Option<u64>,
@@ -310,6 +313,9 @@ impl App {
             search_query: String::new(),
             startup_lookup: false,
             search_scope: crate::search::SearchScope::default(),
+            search_depth: crate::search::SearchDepth::default(),
+            search_settings: crate::SearchSettings::default(),
+            search_include_excluded: false,
             search_snapshot: None,
             search_worker: crate::search::SearchWorker::new(),
             search_generation: None,
@@ -854,8 +860,46 @@ impl App {
         self.search_scope
     }
 
+    pub fn search_depth(&self) -> crate::search::SearchDepth {
+        self.search_depth
+    }
+
+    pub fn search_include_excluded(&self) -> bool {
+        self.search_include_excluded
+    }
+
+    pub fn set_search_settings(&mut self, settings: crate::SearchSettings) {
+        self.search_settings = settings;
+        if self.is_searching() {
+            self.request_search();
+        }
+    }
+
+    pub fn toggle_search_depth(&mut self) {
+        use crate::search::{SearchDepth, SearchScope};
+        self.search_depth = match self.search_depth {
+            SearchDepth::Local => SearchDepth::Recursive,
+            SearchDepth::Recursive => {
+                self.search_scope = SearchScope::Names;
+                SearchDepth::Local
+            }
+        };
+        if self.is_searching() {
+            self.request_search();
+        }
+    }
+
+    pub fn toggle_search_exclusions(&mut self) {
+        self.search_include_excluded = !self.search_include_excluded;
+        if self.is_searching() && self.search_depth == crate::search::SearchDepth::Recursive {
+            self.request_search();
+        }
+    }
+
     pub fn cycle_search_scope(&mut self) {
         self.search_scope = self.search_scope.next();
+        // Choosing contents explicitly also chooses recursive traversal.
+        self.search_depth = crate::search::SearchDepth::Recursive;
         if self.is_searching() {
             self.request_search();
         }
@@ -1397,6 +1441,9 @@ impl App {
             return;
         }
         self.startup_lookup = false;
+        self.search_depth = crate::search::SearchDepth::Local;
+        self.search_scope = crate::search::SearchScope::Names;
+        self.search_include_excluded = false;
         self.search_snapshot = Some(SearchSnapshot {
             current_dir: self.current_dir.clone(),
             entries: self.entries.clone(),
@@ -1419,6 +1466,8 @@ impl App {
         }
         self.startup_lookup = true;
         self.search_scope = crate::search::SearchScope::Names;
+        self.search_depth = crate::search::SearchDepth::Recursive;
+        self.search_include_excluded = false;
         self.search_query = query;
         self.request_search();
     }
@@ -1457,12 +1506,8 @@ impl App {
         if self.search_selection.is_none() {
             self.search_selection = self.selected_search_hit().map(SearchSelection::from);
         }
-        self.search_generation = Some(self.search_worker.request(
-            self.current_dir.clone(),
-            self.search_query.clone(),
-            self.show_hidden,
-            self.search_scope,
-        ));
+        self.search_worker.cancel();
+        self.search_generation = None;
         self.search_hits.clear();
         self.search_name_count = 0;
         self.search_line_count = 0;
@@ -1472,6 +1517,54 @@ impl App {
         self.search_scanned = 0;
         self.search_truncated = false;
         self.status = None;
+        if self.search_query.is_empty() {
+            // Keep the current folder usable before the next query.
+            self.entries = self.all_entries.clone();
+            self.search_selection = None;
+        } else if self.search_depth == crate::search::SearchDepth::Local {
+            let mut matcher = crate::matching::NameMatcher::new(&self.search_query);
+            let mut hits: Vec<_> = self
+                .all_entries
+                .iter()
+                .filter_map(|entry| {
+                    let name = entry.name.to_string_lossy();
+                    let matched = matcher.find(&name)?;
+                    Some(crate::search::SearchHit {
+                        kind: crate::search::SearchHitKind::Name,
+                        path: entry.path.clone(),
+                        is_dir: entry.is_dir,
+                        is_symlink: entry.is_symlink,
+                        line: None,
+                        excerpt: name.into_owned(),
+                        first_match: matched.ranges[0].clone(),
+                        name_rank: Some(matched.rank),
+                        name_ranges: matched.ranges,
+                        excerpt_start: 0,
+                    })
+                })
+                .collect();
+            hits.sort_unstable_by(|left, right| {
+                left.name_rank
+                    .cmp(&right.name_rank)
+                    .then_with(|| left.path.cmp(&right.path))
+            });
+            self.search_scanned = self.all_entries.len();
+            self.merge_search_hits(hits);
+            self.restore_search_selection(None, true);
+        } else {
+            self.search_worker
+                .set_exclude_dirs(if self.search_include_excluded {
+                    Arc::from([])
+                } else {
+                    Arc::clone(&self.search_settings.exclude_dirs)
+                });
+            self.search_generation = Some(self.search_worker.request(
+                self.current_dir.clone(),
+                self.search_query.clone(),
+                self.show_hidden,
+                self.search_scope,
+            ));
+        }
         self.refresh_preview();
     }
 
@@ -1648,6 +1741,10 @@ impl App {
 
     pub fn activate_selected(&mut self) -> NavigationResult {
         match self.selected_entry() {
+            Some(entry) if entry.is_dir && self.is_searching() && !self.startup_lookup => {
+                self.enter_selected();
+                NavigationResult::Continue
+            }
             Some(entry) if entry.is_dir => NavigationResult::Accept(entry.path.clone()),
             Some(_) => {
                 self.open_viewer();
@@ -1697,7 +1794,18 @@ impl App {
                 self.status = None;
                 self.refresh_preview();
                 if self.is_searching() {
+                    // Navigation commits the new folder, not the previous query.
+                    self.search_query.clear();
+                    self.search_snapshot = Some(SearchSnapshot {
+                        current_dir: self.current_dir.clone(),
+                        entries: self.entries.clone(),
+                        all_entries: self.all_entries.clone(),
+                        selected: self.selected,
+                    });
+                    let selected = self.selected;
                     self.request_search();
+                    self.selected = selected;
+                    self.refresh_preview();
                 }
             }
             Err(error) => {
@@ -1715,8 +1823,21 @@ impl App {
             self.sort_direction,
         ) {
             Ok(entries) => {
+                // Listing indexes differ from ranked result indexes.
+                if self.is_searching() && self.search_selection.is_none() {
+                    self.search_selection = self.selected_search_hit().map(SearchSelection::from);
+                }
                 self.all_entries = entries;
                 self.apply_sort(selected_name.as_deref());
+                if self.is_searching() {
+                    self.search_snapshot = Some(SearchSnapshot {
+                        current_dir: self.current_dir.clone(),
+                        entries: self.entries.clone(),
+                        all_entries: self.all_entries.clone(),
+                        selected: self.selected,
+                    });
+                    self.request_search();
+                }
                 self.status = None;
             }
             Err(error) => {
@@ -2064,6 +2185,7 @@ mod tests {
         fs::write(temp.path().join("notes.md"), source).unwrap();
         let mut app = App::new(temp.path().to_path_buf()).unwrap();
         app.begin_search();
+        app.cycle_search_scope();
         for ch in "hidden.example".chars() {
             app.push_search_char(ch);
         }
@@ -2100,6 +2222,7 @@ mod tests {
         fs::write(temp.path().join("notes.md"), source).unwrap();
         let mut app = App::new(temp.path().to_path_buf()).unwrap();
         app.begin_search();
+        app.cycle_search_scope();
         for ch in "needle".chars() {
             app.push_search_char(ch);
         }
@@ -2163,6 +2286,7 @@ mod tests {
         fs::write(temp.path().join("notes.txt"), &source).unwrap();
         let mut app = App::new(temp.path().to_path_buf()).unwrap();
         app.begin_search();
+        app.cycle_search_scope();
         for ch in "needle".chars() {
             app.push_search_char(ch);
         }
@@ -2195,6 +2319,7 @@ mod tests {
         fs::write(temp.path().join("notes.txt"), &source).unwrap();
         let mut app = App::new(temp.path().to_path_buf()).unwrap();
         app.begin_search();
+        app.cycle_search_scope();
         for ch in "copper".chars() {
             app.push_search_char(ch);
         }
@@ -2712,6 +2837,91 @@ mod tests {
         assert!(app.preview().document().is_none());
     }
 
+    #[test]
+    fn local_filter_uses_only_child_basenames_and_keeps_navigation_live() {
+        use crate::search::{SearchDepth, SearchScope};
+        let temp = tempdir().unwrap();
+        let folder = temp.path().join("needle-folder");
+        fs::create_dir_all(folder.join("deep")).unwrap();
+        fs::write(folder.join("plain.txt"), "needle in content").unwrap();
+        fs::write(folder.join("deep/needle.txt"), "needle").unwrap();
+        fs::create_dir(temp.path().join("target")).unwrap();
+        fs::write(temp.path().join("target/needle.txt"), "needle").unwrap();
+        fs::write(temp.path().join("content.txt"), "needle").unwrap();
+        let mut app = App::new(temp.path().to_path_buf()).unwrap();
+        app.begin_search();
+        app.paste("needle");
+        assert_eq!(app.search_depth(), SearchDepth::Local);
+        assert_eq!(app.search_scope(), SearchScope::Names);
+        assert!(!app.search_pending());
+        assert_eq!(app.entries().len(), 1);
+        assert_eq!(app.selected_entry().unwrap().path, folder);
+        assert_eq!(app.activate_selected(), NavigationResult::Continue);
+        assert_eq!(app.current_dir(), folder);
+        assert!(app.is_searching());
+        assert!(app.search_query().is_empty());
+        app.paste("needle");
+        assert!(
+            app.entries().is_empty(),
+            "parent basename must not match its children"
+        );
+        app.go_parent();
+        assert!(app.search_query().is_empty());
+        assert_eq!(app.selected_entry().unwrap().path, folder);
+        app.cancel_search();
+        assert_eq!(app.current_dir(), temp.path());
+        assert_eq!(app.selected_entry().unwrap().path, folder);
+        app.begin_search();
+        app.paste("target");
+        app.enter_selected();
+        assert!(app.current_dir().ends_with("target"));
+        assert_eq!(
+            app.entries().len(),
+            1,
+            "recursive exclusions must not restrict browsing"
+        );
+    }
+
+    #[test]
+    fn recursive_override_and_hidden_visibility_are_independent() {
+        let temp = tempdir().unwrap();
+        fs::create_dir_all(temp.path().join("target")).unwrap();
+        fs::create_dir(temp.path().join("a-dir")).unwrap();
+        let selected = temp.path().join("needle-dir");
+        fs::create_dir(&selected).unwrap();
+        fs::write(temp.path().join("target/needle.txt"), "needle").unwrap();
+        fs::write(temp.path().join(".hidden-needle"), "needle").unwrap();
+        let mut app = App::new(temp.path().to_path_buf()).unwrap();
+        app.begin_search();
+        app.paste("needle");
+        app.toggle_search_depth();
+        finish_search(&mut app);
+        assert_eq!(app.entries().len(), 1);
+        assert_eq!(app.selected_entry().unwrap().path, selected);
+        app.toggle_search_exclusions();
+        finish_search(&mut app);
+        assert_eq!(app.entries().len(), 2);
+        assert_eq!(app.selected_entry().unwrap().path, selected);
+        assert!(
+            app.entries()
+                .iter()
+                .any(|entry| entry.path.ends_with("target/needle.txt"))
+        );
+        app.toggle_hidden();
+        finish_search(&mut app);
+        assert_eq!(app.entries().len(), 3);
+        assert_eq!(app.selected_entry().unwrap().path, selected);
+        app.toggle_search_exclusions();
+        finish_search(&mut app);
+        assert_eq!(app.entries().len(), 2);
+        assert_eq!(app.selected_entry().unwrap().path, selected);
+        assert!(
+            app.entries()
+                .iter()
+                .any(|entry| entry.path.ends_with(".hidden-needle"))
+        );
+    }
+
     fn finish_search(app: &mut App) {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         while app.search_pending() {
@@ -2729,6 +2939,7 @@ mod tests {
         let selected = app.selected_entry().unwrap().clone();
         fs::write(temp.path().join("Alpha/inside.txt"), "zero\nNeedle here\n").unwrap();
         app.begin_search();
+        app.cycle_search_scope();
         for character in "NEEDLE".chars() {
             app.push_search_char(character);
         }
@@ -2760,6 +2971,7 @@ mod tests {
         fs::write(temp.path().join("notes.txt"), "a\rb\nneedle\r\n").unwrap();
         let mut app = App::new(temp.path().to_path_buf()).unwrap();
         app.begin_search();
+        app.cycle_search_scope();
         for ch in "needle".chars() {
             app.push_search_char(ch);
         }
@@ -2787,6 +2999,7 @@ mod tests {
         fs::write(temp.path().join("notes.txt"), "needle\n".repeat(300)).unwrap();
         let mut app = App::new(temp.path().to_path_buf()).unwrap();
         app.begin_search();
+        app.cycle_search_scope();
         for ch in "needle".chars() {
             app.push_search_char(ch);
         }
@@ -2828,8 +3041,8 @@ mod tests {
         app.begin_search();
         app.go_parent();
         app.cancel_search();
-        assert!(app.current_dir().ends_with("Alpha"));
-        assert_eq!(app.selected_entry().unwrap().name, "inside.txt");
+        assert_eq!(app.current_dir(), _temp.path());
+        assert_eq!(app.selected_entry().unwrap().name, "Alpha");
     }
 
     #[test]
@@ -2897,6 +3110,7 @@ mod tests {
         fs::write(temp.path().join("needle"), "text").unwrap();
         let mut app = App::new(temp.path().to_path_buf()).unwrap();
         app.begin_search();
+        app.toggle_search_depth();
         for ch in "needle".chars() {
             app.push_search_char(ch);
         }
@@ -2914,11 +3128,9 @@ mod tests {
     }
 
     #[test]
-    fn search_scope_maps_selection_and_keeps_session_scope() {
-        use crate::search::{SearchHitKind, SearchScope};
+    fn search_scope_maps_selection_and_new_filter_returns_to_local_names() {
+        use crate::search::{SearchDepth, SearchHitKind, SearchScope};
         let temp = tempdir().unwrap();
-        fs::create_dir(temp.path().join("needle-folder")).unwrap();
-        fs::write(temp.path().join("needle-folder/child.txt"), "plain").unwrap();
         fs::write(
             temp.path().join("needle.txt"),
             "first needle\nskip\nlast needle\n",
@@ -2928,38 +3140,17 @@ mod tests {
         let mut app = App::new(temp.path().to_path_buf()).unwrap();
         app.begin_search();
         app.paste("needle");
-        finish_search(&mut app);
-        assert_eq!(app.search_counts(), (3, 3, 2));
-        let name = app
-            .search_hits
-            .iter()
-            .position(|hit| hit.path.ends_with("needle.txt") && hit.kind == SearchHitKind::Name)
-            .unwrap();
-        assert_eq!(app.search_file_line_count(name), 2);
-        assert_eq!(app.search_file_line_count(name + 1), 0);
-        app.selected = app
-            .search_hits
-            .iter()
-            .position(|hit| hit.path.ends_with("needle-folder") && hit.kind == SearchHitKind::Name)
-            .unwrap();
-        app.refresh_preview();
-
-        // An unmatched directory has no content row: completion falls back to the first group.
+        assert_eq!(app.search_counts(), (1, 0, 0));
         app.cycle_search_scope();
         finish_search(&mut app);
-        assert_eq!(app.search_counts(), (3, 0, 0));
-        app.cycle_search_scope();
-        finish_search(&mut app);
+        assert_eq!(app.search_depth(), SearchDepth::Recursive);
         assert_eq!(app.search_scope(), SearchScope::Content);
         assert_eq!(app.search_counts(), (0, 3, 2));
-        assert!(app.selected_entry().unwrap().path.ends_with("needle.txt"));
-        assert_eq!(app.selected_search_hit().unwrap().kind, SearchHitKind::File);
-        assert!(app.search_selection.is_none());
-
-        app.page_down(2);
+        app.move_down();
         assert_eq!(app.selected_search_hit().unwrap().line, Some(3));
         app.cycle_search_scope();
         finish_search(&mut app);
+        assert_eq!(app.search_scope(), SearchScope::Both);
         assert_eq!(app.selected_search_hit().unwrap().kind, SearchHitKind::Line);
         assert_eq!(app.selected_search_hit().unwrap().line, Some(3));
         app.cycle_search_scope();
@@ -2969,16 +3160,10 @@ mod tests {
         finish_search(&mut app);
         assert_eq!(app.selected_search_hit().unwrap().kind, SearchHitKind::Line);
         assert_eq!(app.selected_search_hit().unwrap().line, Some(1));
-        assert_eq!(app.search_query(), "needle");
         app.cancel_search();
-        assert_eq!(app.search_scope(), SearchScope::Content);
-        app.enter_selected();
-        assert!(app.current_dir().ends_with("needle-folder"));
         app.begin_search();
-        assert_eq!(app.search_scope(), SearchScope::Content);
-        app.paste("plain");
-        finish_search(&mut app);
-        assert_eq!(app.search_counts(), (0, 1, 1));
+        assert_eq!(app.search_depth(), SearchDepth::Local);
+        assert_eq!(app.search_scope(), SearchScope::Names);
     }
 
     #[test]
@@ -3058,6 +3243,7 @@ mod tests {
         fs::write(temp.path().join("z.txt"), "needle\nskip\nneedle\n").unwrap();
         let mut app = App::new(temp.path().to_path_buf()).unwrap();
         app.begin_search();
+        app.cycle_search_scope();
         app.paste("needle");
         finish_search(&mut app);
         app.move_last();
@@ -3316,6 +3502,7 @@ mod tests {
         assert_eq!(&*app.preview().document().unwrap().source, "other source");
         assert!(!app.poll_preview());
         app.begin_search();
+        app.cycle_search_scope();
         for ch in "needle".chars() {
             app.push_search_char(ch);
         }

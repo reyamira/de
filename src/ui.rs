@@ -2619,69 +2619,79 @@ fn render_footer(frame: &mut Frame<'_>, app: &App, area: Rect, palette: &Palette
 }
 
 fn search_footer(app: &App, width: usize, palette: &Palette) -> Paragraph<'static> {
-    use crate::search::SearchScope;
-    let label = app.search_scope().label();
-    let short_label = match app.search_scope() {
-        SearchScope::Names => "Names",
-        _ => label,
+    let depth = app.search_depth().label();
+    let scope = app.search_scope().label();
+    let extras = if app.search_include_excluded() {
+        "on"
+    } else {
+        "off"
     };
     let limit = if app.search_truncated() { " LIMIT" } else { "" };
     let budget = width.saturating_sub(limit.len());
-    let (label, control) = [
-        (label, " Shift+Tab"),
-        (short_label, " Shift+Tab"),
-        (short_label, " ⇧Tab"),
-        (&short_label[..1], " ⇧Tab"),
-    ]
-    .into_iter()
-    .find(|(label, control)| label.len() + 2 + UnicodeWidthStr::width(*control) <= budget)
-    .unwrap_or((&short_label[..1], " ⇧Tab"));
-    let mut used = label.len() + 2 + UnicodeWidthStr::width(control);
-    let mut spans = vec![
-        Span::styled(format!("[{label}]"), emphasis_style(palette)),
-        key(control, palette),
-    ];
-    let (names, lines, files) = app.search_counts();
-    let mut append = |full: String, compact: String| {
-        let remaining = budget.saturating_sub(used + 3);
-        let (separator, text) = if UnicodeWidthStr::width(full.as_str()) <= remaining {
-            (" · ", full)
-        } else if UnicodeWidthStr::width(compact.as_str()) <= remaining {
-            (" · ", compact)
-        } else if UnicodeWidthStr::width(compact.as_str()) <= budget.saturating_sub(used + 1) {
-            (" ", compact)
-        } else {
-            return;
-        };
-        used += UnicodeWidthStr::width(separator) + UnicodeWidthStr::width(text.as_str());
-        spans.push(hint(format!("{separator}{text}"), palette));
+    let short_mode = format!("[{}/{}]", &depth[..1], &scope[..1]);
+    let full_mode = format!("[{depth} {scope}]");
+    let (mode, controls) = if budget >= 64 {
+        (full_mode, format!(" ^R depth ⇧Tab kind ^X extras:{extras}"))
+    } else if budget >= 40 {
+        (short_mode, format!(" ^R depth ⇧Tab kind ^X:{extras}"))
+    } else if budget >= 25 {
+        (short_mode, format!(" ^R ⇧Tab ^X:{extras}"))
+    } else if budget >= 13 {
+        (
+            short_mode,
+            format!(
+                " ^R ^X{}",
+                if app.search_include_excluded() {
+                    "+"
+                } else {
+                    "-"
+                }
+            ),
+        )
+    } else {
+        (
+            short_mode,
+            if budget >= 8 {
+                " ^R".into()
+            } else {
+                String::new()
+            },
+        )
     };
-    append(
-        format!("{names} names · {lines} lines in {files} files"),
-        format!("N:{names} L:{lines} F:{files}"),
-    );
+    let mut used =
+        UnicodeWidthStr::width(mode.as_str()) + UnicodeWidthStr::width(controls.as_str());
+    let mut spans = vec![
+        Span::styled(mode, emphasis_style(palette)),
+        key(controls, palette),
+    ];
+    let mut append = |text: String| {
+        let size = UnicodeWidthStr::width(text.as_str()) + 2;
+        if used + size <= budget {
+            spans.push(hint(format!("  {text}"), palette));
+            used += size;
+        }
+    };
+    let (names, lines, files) = app.search_counts();
+    append(format!("N:{names} L:{lines} F:{files}"));
     append(
         if app.search_pending() {
             "searching…"
         } else {
-            "complete"
+            "done"
         }
-        .to_owned(),
-        if app.search_pending() { "…" } else { "done" }.to_owned(),
-    );
-    append(
-        format!("{} paths scanned", app.search_scanned()),
-        format!("S:{}", app.search_scanned()),
+        .into(),
     );
     append(
         if app.is_startup_lookup() {
             "Esc cancel"
         } else {
-            "Esc restore"
+            "Esc clear"
         }
-        .to_owned(),
-        "Esc".to_owned(),
+        .into(),
     );
+    append("←→ browse".into());
+    append("Alt+. hidden".into());
+    append(format!("S:{}", app.search_scanned()));
     if !limit.is_empty() {
         spans.push(key(limit, palette));
     }
@@ -3401,6 +3411,8 @@ mod tests {
         fs::write(temp.path().join("README.md"), "hello").unwrap();
         let mut app = App::new(temp.path().to_path_buf()).unwrap();
         app.begin_search();
+        app.cycle_search_scope();
+        app.cycle_search_scope();
         for character in "cargo".chars() {
             app.push_search_char(character);
         }
@@ -3428,18 +3440,14 @@ mod tests {
             };
             assert_eq!(row(0).trim_end(), "/ cargo▏");
             let footer = row(9);
-            assert!(footer.starts_with("[Both] Shift+Tab"));
-            assert!(!footer.contains("Content") && !footer.contains("Files & folders"));
+            assert!(footer.contains("^R"));
+            assert!(footer.contains("⇧Tab"));
+            assert!(footer.contains("^X"));
             if width >= 80 {
-                assert!(
-                    footer.contains("2 names")
-                        && footer.contains("2 lines")
-                        && footer.contains("1 files")
-                );
+                assert!(footer.starts_with("[Recursive Both]"));
             } else {
-                assert!(footer.contains("N:2 L:2 F:1"));
+                assert!(footer.starts_with("[R/B]"));
             }
-            assert!(footer.contains("complete") || footer.contains("done"));
             let [_, body, _] = picker_areas(Rect::new(0, 0, width, 10));
             let list = if width >= TWO_PANE_MIN_WIDTH {
                 picker_panes(body)[0]
@@ -3461,67 +3469,44 @@ mod tests {
     }
 
     #[test]
-    fn search_keeps_only_active_mode_control_in_footer_and_query_tail_in_header() {
-        use crate::search::SearchScope;
+    fn search_depth_kind_and_override_remain_visible_with_query_tail() {
         let temp = tempdir().unwrap();
         let mut app = App::new(temp.path().to_path_buf()).unwrap();
         app.begin_search();
         let query = format!("{}e\u{301}-tail", "界".repeat(80));
-        for character in query.chars() {
-            app.push_search_char(character);
-        }
-        for scope in [SearchScope::Both, SearchScope::Names, SearchScope::Content] {
-            assert_eq!(app.search_scope(), scope);
-            for width in [112, 80, 40, 28, 20, 16] {
-                let mut terminal = Terminal::new(TestBackend::new(width, 3)).unwrap();
-                terminal
-                    .draw(|frame| {
-                        let palette = app.theme().palette();
-                        render_search_header(frame, &app, Rect::new(0, 0, width, 1), &palette);
-                        render_footer(frame, &app, Rect::new(0, 2, width, 1), &palette);
-                    })
-                    .unwrap();
-                let buffer = terminal.backend().buffer();
-                let row = |y| {
-                    (0..width)
-                        .map(|x| buffer[(x, y)].symbol())
-                        .collect::<String>()
-                };
-                let header = row(0);
-                assert!(header.starts_with("/ …"));
-                assert!(header.trim_end().ends_with("e\u{301}-tail▏"));
-                assert!(!header.contains("Tab") && !header.contains(scope.label()));
-                let footer = row(2);
-                let label = if scope == SearchScope::Names && width < 27 {
-                    "Names"
-                } else {
-                    scope.label()
-                };
-                let control = if width as usize >= label.len() + 12 {
-                    "Shift+Tab"
-                } else {
-                    "⇧Tab"
-                };
-                assert!(footer.starts_with(&format!("[{label}] {control}")));
-                for inactive in [SearchScope::Both, SearchScope::Names, SearchScope::Content] {
-                    if inactive != scope {
-                        assert!(!footer.contains(inactive.label()));
+        app.paste(&query);
+        for recursive in [false, true] {
+            for included in [false, true] {
+                for width in [112, 80, 40, 28, 20, 16] {
+                    let mut terminal = Terminal::new(TestBackend::new(width, 3)).unwrap();
+                    terminal
+                        .draw(|frame| {
+                            let palette = app.theme().palette();
+                            render_search_header(frame, &app, Rect::new(0, 0, width, 1), &palette);
+                            render_footer(frame, &app, Rect::new(0, 2, width, 1), &palette);
+                        })
+                        .unwrap();
+                    let buffer = terminal.backend().buffer();
+                    let row = |y| {
+                        (0..width)
+                            .map(|x| buffer[(x, y)].symbol())
+                            .collect::<String>()
+                    };
+                    let header = row(0);
+                    assert!(header.starts_with("/ …"));
+                    assert!(header.trim_end().ends_with("e\u{301}-tail▏"));
+                    let footer = row(2);
+                    assert!(footer.contains(if recursive { "[R" } else { "[L" }));
+                    assert!(footer.contains("^R"));
+                    assert!(footer.contains("^X"));
+                    if width >= 28 {
+                        assert!(footer.contains("⇧Tab"));
+                        assert!(footer.contains(if included { "on" } else { "off" }));
                     }
                 }
-                // Check visible control cells, not just text assembled before clipping.
-                for x in 0..(label.len() + 2) as u16 {
-                    assert_eq!(buffer[(x, 2)].fg, app.theme().palette().emphasis_foreground);
-                    assert_eq!(buffer[(x, 2)].bg, app.theme().palette().emphasis_background);
-                    assert!(buffer[(x, 2)].modifier.contains(Modifier::BOLD));
-                }
-                let control_end = label.len() + 3 + UnicodeWidthStr::width(control);
-                assert!(control_end <= width as usize);
-                assert_eq!(
-                    buffer[((control_end - 1) as u16, 2)].fg,
-                    app.theme().palette().accent
-                );
+                app.toggle_search_exclusions();
             }
-            app.cycle_search_scope();
+            app.toggle_search_depth();
         }
     }
 
@@ -3531,6 +3516,7 @@ mod tests {
         fs::write(temp.path().join("many.txt"), "needle\n".repeat(10_001)).unwrap();
         let mut app = App::new(temp.path().to_path_buf()).unwrap();
         app.begin_search();
+        app.cycle_search_scope();
         for character in "needle".chars() {
             app.push_search_char(character);
         }
@@ -3554,14 +3540,11 @@ mod tests {
             let text = (0..width)
                 .map(|x| buffer[(x, 0)].symbol())
                 .collect::<String>();
-            let control = if width >= 22 {
-                "[Both] Shift+Tab"
-            } else if width >= 17 {
-                "[Both] ⇧Tab"
+            assert!(text.starts_with(if width >= 70 {
+                "[Recursive Content]"
             } else {
-                "[B] ⇧Tab"
-            };
-            assert!(text.starts_with(control));
+                "[R/C]"
+            }));
             assert!(text.trim_end().ends_with(" LIMIT"));
             let last = UnicodeWidthStr::width(text.trim_end()) as u16 - 1;
             assert_eq!(buffer[(last, 0)].fg, app.theme().palette().accent);
