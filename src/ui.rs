@@ -1150,7 +1150,7 @@ fn preview_text_lines(
         && app
             .preview()
             .document()
-            .is_some_and(|document| document.source_lines)
+            .is_some_and(|document| document.source_lines())
     {
         let (rows, _) = numbered_source_rows(&notices, document_lines, width, palette);
         let count = rows.len();
@@ -1376,6 +1376,7 @@ pub(crate) struct ViewerText {
     browser_query: String,
     browser_matches: Vec<std::ops::Range<usize>>,
     rows: Vec<Line<'static>>,
+    gutter: u16,
     source_rows: Vec<usize>,
     geometry: Vec<Vec<SourceCell>>,
 }
@@ -1394,9 +1395,11 @@ fn source_geometry(
     reading: bool,
     notices: &[Line<'static>],
     palette: &Palette,
-) -> (Vec<Line<'static>>, Vec<usize>, Vec<Vec<SourceCell>>) {
+) -> (Vec<Line<'static>>, Vec<usize>, Vec<Vec<SourceCell>>, u16) {
     use unicode_segmentation::UnicodeSegmentation;
-    let gutter = if reading {
+    // Formatted rows have no original line numbers to show.
+    let numbered = document.source_lines();
+    let gutter = if reading || !numbered {
         0
     } else {
         source_gutter_width(document.lines.len(), width)
@@ -1407,11 +1410,12 @@ fn source_geometry(
     let mut geometry = vec![Vec::new(); rows.len()];
     let mut paragraphs: Vec<(usize, Vec<SourceCell>)> = Vec::new();
     let mut joining = false;
-    for (index, source) in crate::document::logical_lines(&document.source)
+    let display = document.display_text();
+    for (index, source) in crate::document::logical_lines(display)
         .take(document.lines.len())
         .enumerate()
     {
-        let offset = source.as_ptr() as usize - document.source.as_ptr() as usize;
+        let offset = source.as_ptr() as usize - display.as_ptr() as usize;
         let styles = &document.lines[index];
         let mut display_byte = 0;
         let mut cells = Vec::new();
@@ -1519,7 +1523,10 @@ fn source_geometry(
             geometry.push(cells);
         }
     }
-    (rows, sources, geometry)
+    if !numbered {
+        sources.clear();
+    }
+    (rows, sources, geometry, gutter)
 }
 
 pub(crate) fn source_hit_test(app: &App, width: u16, column: u16, row: usize) -> Option<usize> {
@@ -1535,11 +1542,7 @@ pub(crate) fn source_hit_test(app: &App, width: u16, column: u16, row: usize) ->
             .nth(line.checked_sub(1)?)
             .map(|text| text.as_ptr() as usize - source.as_ptr() as usize);
     }
-    let gutter = if app.is_reading() {
-        0
-    } else {
-        source_gutter_width(app.preview().document()?.lines.len(), width)
-    };
+    let gutter = cached.gutter;
     let mut x = column.saturating_sub(gutter) as usize;
     for cell in cells {
         if x.saturating_mul(2) < cell.width {
@@ -1573,11 +1576,7 @@ fn highlighted_source_row(
         return cached.rows[row].clone();
     };
     let mut spans = Vec::new();
-    let gutter = if app.is_reading() {
-        0
-    } else {
-        source_gutter_width(app.preview().document().unwrap().lines.len(), cached.width)
-    };
+    let gutter = cached.gutter;
     if gutter > 0 {
         spans.push(cached.rows[row].spans[0].clone());
     }
@@ -2385,12 +2384,8 @@ fn viewer_text<'a>(app: &'a App, width: u16, palette: &Palette) -> std::cell::Re
         text.width != width || text.reading != reading || text.browser_query != browser_query
     });
     if needs_rebuild {
-        let (rows, source_rows, geometry) = if app
-            .preview()
-            .document()
-            .is_some_and(|document| document.source_lines)
+        let (rows, source_rows, geometry, gutter) = if let Some(document) = app.preview().document()
         {
-            let document = app.preview().document().unwrap();
             let notices: Vec<_> = app
                 .preview()
                 .message()
@@ -2401,17 +2396,18 @@ fn viewer_text<'a>(app: &'a App, width: u16, palette: &Palette) -> std::cell::Re
             source_geometry(document, width, reading, &notices, palette)
         } else {
             let (rows, _) = preview_text_lines(app, width, palette, 0, usize::MAX, true);
-            (rows, Vec::new(), Vec::new())
+            (rows, Vec::new(), Vec::new(), 0)
         };
         *cache.borrow_mut() = Some(ViewerText {
             width,
             reading,
             rows,
+            gutter,
             source_rows,
             geometry,
             browser_query: browser_query.to_owned(),
             browser_matches: app.preview().document().map_or_else(Vec::new, |doc| {
-                crate::matching::LiteralMatcher::new(browser_query).ranges(&doc.source)
+                crate::matching::LiteralMatcher::new(browser_query).ranges(doc.display_text())
             }),
         });
     }
@@ -4184,14 +4180,38 @@ mod tests {
         let path = temp.path().join("data.json");
         fs::write(&path, "{\"a\":1,\"b\":2}").unwrap();
         let app = App::new(temp.path().to_path_buf()).unwrap();
-        assert!(!app.preview().document().unwrap().source_lines);
+        assert!(!app.preview().document().unwrap().source_lines());
         let cached = viewer_text(&app, 30, &app.theme().palette());
         assert!(cached.source_rows.is_empty());
         assert!(
             crate::document::load_source(&path, &app.theme().palette())
                 .unwrap()
-                .source_lines
+                .source_lines()
         );
+    }
+
+    #[test]
+    fn formatted_json_selection_copies_the_displayed_text() {
+        let temp = tempdir().unwrap();
+        fs::write(temp.path().join("data.json"), "{\"a\":1,\"b\":2}").unwrap();
+        let mut app = App::new(temp.path().to_path_buf()).unwrap();
+        app.open_viewer();
+        let start = source_hit_test(&app, 30, 2, 1).unwrap();
+        let end = source_hit_test(&app, 30, 29, 2).unwrap();
+        app.begin_viewer_selection(start);
+        app.extend_viewer_selection(end);
+        assert_eq!(app.selected_viewer_text(), Some("\"a\": 1,\n  \"b\": 2"));
+        let mut output = Vec::new();
+        app.copy_viewer_selection(&mut output).unwrap();
+        assert!(output.starts_with(b"\x1b]52;c;"));
+
+        // A selection made in find's raw view must not survive the formatted restore.
+        app.begin_find();
+        app.begin_viewer_selection(0);
+        app.extend_viewer_selection(5);
+        app.finish_find(true);
+        assert!(!app.preview().document().unwrap().source_lines());
+        assert_eq!(app.selected_viewer_text(), None);
     }
 
     #[test]

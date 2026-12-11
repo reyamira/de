@@ -22,8 +22,21 @@ pub struct Document {
     pub markdown_source: Option<Arc<str>>,
     pub supports_reading: bool,
     pub notice: Option<String>,
+    /// Display text when formatting changed it from `source`, as with valid
+    /// JSON. Display rows and viewer selection offsets index this text.
+    pub formatted: Option<Arc<str>>,
+}
+
+impl Document {
     /// True only when display rows retain original source line boundaries.
-    pub source_lines: bool,
+    pub fn source_lines(&self) -> bool {
+        self.formatted.is_none()
+    }
+
+    /// The text whose bytes the display rows show.
+    pub fn display_text(&self) -> &Arc<str> {
+        self.formatted.as_ref().unwrap_or(&self.source)
+    }
 }
 
 // Bound both input and the number of independently allocated display lines.
@@ -89,7 +102,7 @@ fn load_mode(path: &Path, palette: &Palette, raw: bool) -> Result<Document, Stri
             lines: vec![Line::default()],
             source: Arc::from(text),
             notice: Some("Empty file.".into()),
-            source_lines: true,
+            formatted: None,
             markdown_source: is_markdown.then(|| Arc::from(text)),
             supports_reading: !is_markdown
                 && !extension.eq_ignore_ascii_case("json")
@@ -188,7 +201,7 @@ impl Lines {
         }
     }
 
-    fn finish(mut self, notice: Option<String>) -> Document {
+    fn finish(mut self, notice: Option<String>) -> (String, Option<String>) {
         if !self.current.is_empty() || self.lines.is_empty() {
             self.lines.push(Line::from(self.current));
         }
@@ -200,14 +213,16 @@ impl Lines {
         } else {
             notice
         };
-        Document {
-            lines: self.lines,
-            source: Arc::from(""),
-            markdown_source: None,
-            supports_reading: false,
-            source_lines: false,
-            notice,
+        let mut text = String::new();
+        for (index, line) in self.lines.iter().enumerate() {
+            if index != 0 {
+                text.push('\n');
+            }
+            for span in &line.spans {
+                text.push_str(&span.content);
+            }
         }
+        (text, notice)
     }
 }
 
@@ -665,7 +680,7 @@ fn source_document(path: &Path, text: &str, palette: &Palette) -> Document {
         source: Arc::from(""),
         markdown_source: None,
         supports_reading,
-        source_lines: true,
+        formatted: None,
         notice: parts
             .next()
             .map(|_| format!("Preview is limited to {MAX_LINES} lines.")),
@@ -816,22 +831,11 @@ fn format_json(text: &str, palette: &Palette) -> Document {
         }
         previous = byte;
     }
-    let formatted = out.finish(None);
-    let text = formatted
-        .lines
-        .iter()
-        .map(|line| {
-            line.spans
-                .iter()
-                .map(|span| span.content.as_ref())
-                .collect::<String>()
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+    let (text, notice) = out.finish(None);
     let mut doc = source_document(Path::new("source.json"), &text, palette);
     doc.supports_reading = false;
-    doc.source_lines = false;
-    doc.notice = formatted.notice;
+    doc.formatted = Some(Arc::from(text));
+    doc.notice = notice;
     doc
 }
 
@@ -1408,9 +1412,9 @@ mod tests {
         assert_eq!(sanitize("a\x1b[31m\r\nb\t\u{85}"), "a�[31m\nb    �");
         let mut output = Lines::new();
         output.push(&"x\n".repeat(MAX_LINES + 1), Style::default());
-        let doc = output.finish(None);
-        assert_eq!(doc.lines.len(), MAX_LINES);
-        assert!(doc.notice.unwrap().contains("limited"));
+        let (text, notice) = output.finish(None);
+        assert_eq!(text.lines().count(), MAX_LINES);
+        assert!(notice.unwrap().contains("limited"));
     }
 
     #[test]

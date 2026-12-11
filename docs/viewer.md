@@ -114,7 +114,7 @@ If the terminal does not answer promptly, mouse capture stays off for that sessi
 Keyboard controls remain available.
 After the terminal width shrinks, reflow can leave an old frame fragment above the viewer.
 
-Drag source or rendered text to select it.
+Drag source, formatted JSON, or rendered text to select it.
 Press `y` to send selected text through OSC52 to the terminal clipboard.
 With a selection, `Ctrl-C` does the same action.
 Without a selection, `Ctrl-C` retains normal cancellation.
@@ -122,6 +122,7 @@ The terminal must support and permit OSC52.
 The status reports transmission, not clipboard acceptance.
 Copying has a 100,000-byte limit and never writes to directory-selection stdout.
 Source copying preserves original UTF-8 bytes, tabs, and line endings.
+Formatted JSON copying uses the formatted text shown in the viewer.
 Gutters and soft wraps are not part of copied text.
 Rendered copying uses visible plain text, without Markdown delimiters or hidden link destinations.
 

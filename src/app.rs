@@ -816,7 +816,7 @@ impl App {
                 .saved
                 .take()
                 .map(|(_, _, _, document)| document)
-                .filter(|document| !document.source_lines)
+                .filter(|document| !document.source_lines())
         });
         if let Some(document) = original {
             self.preview.document = Some(document);
@@ -1095,7 +1095,7 @@ impl App {
             .preview
             .document
             .as_ref()
-            .is_some_and(|doc| !doc.source_lines)
+            .is_some_and(|doc| !doc.source_lines())
             && let Some(path) = self.preview.path.as_ref()
         {
             let source = &self.preview.document.as_ref().unwrap().source;
@@ -1130,6 +1130,10 @@ impl App {
             if let Some((source, reading, scroll, document)) = self.find.saved.take() {
                 self.source_view = source;
                 self.reading = reading;
+                // Selection offsets index the displayed text, which formatting changes.
+                if !document.source_lines() {
+                    self.viewer_selection = None;
+                }
                 self.preview.document = Some(document);
                 self.set_viewer_scroll(scroll);
                 self.viewer_text_cache.get_mut().take();
@@ -1140,7 +1144,7 @@ impl App {
             self.reveal_match = false;
             self.invalidate_annotations();
         } else if let Some((_, _, _, document)) = self.find.saved.take()
-            && !document.source_lines
+            && !document.source_lines()
         {
             self.find.preview_document.get_or_insert(document);
         }
@@ -1266,7 +1270,7 @@ impl App {
         let text = if self.is_rendered_markdown_view() {
             self.markdown_page.as_ref()?.text.text()
         } else {
-            &self.preview.document.as_ref()?.source
+            self.preview.document.as_ref()?.display_text()
         };
         text.get(range)
     }
@@ -1889,7 +1893,7 @@ impl App {
                     .preview
                     .document
                     .as_ref()
-                    .is_some_and(|doc| doc.source_lines))
+                    .is_some_and(|doc| doc.source_lines()))
         {
             return;
         }
@@ -2263,19 +2267,19 @@ mod tests {
             app.push_find_char(ch);
         }
         app.finish_find(false);
-        assert!(app.preview.document.as_ref().unwrap().source_lines);
+        assert!(app.preview.document.as_ref().unwrap().source_lines());
         assert_eq!(app.preview.document.as_ref().unwrap().source.as_ref(), raw);
         app.begin_find();
         for ch in "nested".chars() {
             app.push_find_char(ch);
         }
         app.finish_find(true);
-        assert!(app.preview.document.as_ref().unwrap().source_lines);
+        assert!(app.preview.document.as_ref().unwrap().source_lines());
         app.close_viewer();
         assert_eq!(app.preview.document.as_ref(), Some(&formatted));
         app.open_viewer();
         assert_eq!(app.preview.document.as_ref(), Some(&formatted));
-        assert!(!app.preview.document.as_ref().unwrap().source_lines);
+        assert!(!app.preview.document.as_ref().unwrap().source_lines());
     }
 
     #[test]
@@ -2384,7 +2388,7 @@ mod tests {
         for ch in "needle".chars() {
             app.push_find_char(ch);
         }
-        assert!(app.preview.document.as_ref().unwrap().source_lines);
+        assert!(app.preview.document.as_ref().unwrap().source_lines());
         assert_eq!(&raw[app.active_match().unwrap()], "needle");
         app.finish_find(true);
         assert_eq!(app.preview.document.as_ref(), Some(&formatted));
